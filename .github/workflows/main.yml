@@ -13,40 +13,78 @@ permissions:
 jobs:
   build-windows-exe:
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Locate FrameForge source folder
+      - name: Locate or extract FrameForge source files
         id: paths
-        shell: pwsh
         run: |
-          if (Test-Path "FrameForge-Game-Optimizer/FrameForgeOptimizer.cs") {
-            echo "src=FrameForge-Game-Optimizer" >> $env:GITHUB_OUTPUT
-          } elseif (Test-Path "FrameForgeOptimizer.cs") {
-            echo "src=." >> $env:GITHUB_OUTPUT
-          } elseif (Test-Path "FrameForge-Game-Optimizer/frameforge_optimizer.py") {
-            echo "src=FrameForge-Game-Optimizer" >> $env:GITHUB_OUTPUT
-          } else {
-            echo "src=." >> $env:GITHUB_OUTPUT
+          $cs = Get-ChildItem -Recurse -Filter "FrameForgeOptimizer.cs" -File | Select-Object -First 1
+          $py = Get-ChildItem -Recurse -Filter "frameforge_optimizer.py" -File | Select-Object -First 1
+
+          if (-not $cs -and -not $py) {
+            $zip = Get-ChildItem -Recurse -Filter "*.zip" -File | Select-Object -First 1
+            if ($zip) {
+              Write-Host "Extracting $($zip.FullName) ..."
+              Expand-Archive -Path $zip.FullName -DestinationPath "extracted" -Force
+              $cs = Get-ChildItem -Path "extracted" -Recurse -Filter "FrameForgeOptimizer.cs" -File | Select-Object -First 1
+              $py = Get-ChildItem -Path "extracted" -Recurse -Filter "frameforge_optimizer.py" -File | Select-Object -First 1
+            }
           }
 
+          if (-not $cs -and -not $py) {
+            Write-Host "::error::Nenhum arquivo FrameForgeOptimizer.cs, frameforge_optimizer.py ou .zip foi encontrado no repositorio. Faca upload dos arquivos baixados do FrameForge."
+            exit 1
+          }
+
+          $targetDir = if ($cs) { $cs.Directory.FullName } else { $py.Directory.FullName }
+          Write-Host "Source directory: $targetDir"
+          "src=$targetDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
       - name: Build Native C# EXE (csc.exe)
-        shell: cmd
         run: |
-          set "SRC=${{ steps.paths.outputs.src }}"
-          if not exist "%SRC%\FrameForgeOptimizer.cs" (
-            echo Skipping C# build (FrameForgeOptimizer.cs not found).
-            exit /b 0
+          $src = "${{ steps.paths.outputs.src }}"
+          $csFile = Join-Path $src "FrameForgeOptimizer.cs"
+          if (-not (Test-Path $csFile)) {
+            Write-Host "FrameForgeOptimizer.cs not found, skipping C# build."
+            exit 0
+          }
+
+          $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) {
+            $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework\v4.0.30319\csc.exe"
+          }
+
+          $outExe = Join-Path $src "FrameForgeOptimizer.exe"
+          $argsList = @(
+            "/nologo",
+            "/target:winexe",
+            "/optimize+",
+            "/out:$outExe",
+            "/r:System.dll",
+            "/r:System.Drawing.dll",
+            "/r:System.Windows.Forms.dll"
           )
-          set "CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          "%CSC%" /nologo /target:winexe /optimize+ ^
-            /out:"%SRC%\FrameForgeOptimizer.exe" ^
-            /win32icon:"%SRC%\frameforge.ico" ^
-            /win32manifest:"%SRC%\app.manifest" ^
-            /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
-            "%SRC%\FrameForgeOptimizer.cs"
+
+          $icoFile = Join-Path $src "frameforge.ico"
+          if (Test-Path $icoFile) { $argsList += "/win32icon:$icoFile" }
+
+          $manifestFile = Join-Path $src "app.manifest"
+          if (Test-Path $manifestFile) { $argsList += "/win32manifest:$manifestFile" }
+
+          $argsList += $csFile
+
+          Write-Host "Running $csc ..."
+          & $csc @argsList
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          Write-Host "Built $outExe"
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -54,28 +92,42 @@ jobs:
           python-version: '3.11'
 
       - name: Build Python EXE (PyInstaller)
-        shell: pwsh
         run: |
           $src = "${{ steps.paths.outputs.src }}"
           $pyFile = Join-Path $src "frameforge_optimizer.py"
           if (-not (Test-Path $pyFile)) {
-            Write-Host "Skipping Python build (frameforge_optimizer.py not found)."
+            Write-Host "frameforge_optimizer.py not found, skipping Python build."
             exit 0
           }
+
           python -m pip install --upgrade pip pyinstaller
           Push-Location $src
-          python -m PyInstaller --noconfirm --onefile --noconsole --uac-admin `
-            --icon="frameforge.ico" `
-            --name="FrameForgeOptimizer_Py" `
-            "frameforge_optimizer.py"
+          $pyArgs = @(
+            "-m", "PyInstaller",
+            "--noconfirm",
+            "--onefile",
+            "--noconsole",
+            "--uac-admin",
+            "--name=FrameForgeOptimizer_Py"
+          )
+          if (Test-Path "frameforge.ico") {
+            $pyArgs += "--icon=frameforge.ico"
+          }
+          $pyArgs += "frameforge_optimizer.py"
+
+          & python @pyArgs
+          if ($LASTEXITCODE -ne 0) {
+            Pop-Location
+            exit $LASTEXITCODE
+          }
           Copy-Item "dist/FrameForgeOptimizer_Py.exe" "FrameForgeOptimizer_Py.exe" -Force
           Pop-Location
 
       - name: Package final ZIP with compiled EXE
-        shell: pwsh
         run: |
           $src = "${{ steps.paths.outputs.src }}"
           New-Item -ItemType Directory -Path "release" -Force | Out-Null
+
           $include = @(
             "FrameForgeOptimizer.exe",
             "FrameForgeOptimizer_Py.exe",
@@ -86,10 +138,21 @@ jobs:
             "frameforge.ico",
             "START_HERE_README.txt"
           )
-          $toPack = foreach ($name in $include) {
+
+          $toPack = @()
+          foreach ($name in $include) {
             $p = Join-Path $src $name
-            if (Test-Path $p) { $p }
+            if (Test-Path $p) {
+              $toPack += $p
+              Write-Host "Adding: $name"
+            }
           }
+
+          if ($toPack.Count -eq 0) {
+            Write-Host "::error::Nenhum arquivo gerado para empacotar."
+            exit 1
+          }
+
           Compress-Archive -Path $toPack -DestinationPath "release/FrameForge-Optimizer-Windows.zip" -Force
 
       - name: Upload EXE ZIP Artifact
